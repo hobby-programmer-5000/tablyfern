@@ -1,12 +1,13 @@
 """Windows desktop interface for Tablyfern."""
 
 import json
+import re
 import sys
 import threading
 from itertools import islice
 from pathlib import Path
 
-from PySide6.QtCore import QSize, QThread, QTimer, Qt, Slot
+from PySide6.QtCore import QMimeData, QSize, QThread, QTimer, Qt, Slot
 from PySide6.QtGui import QFontDatabase, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -54,6 +55,19 @@ from version import VERSION
 
 PREVIEW_ROWS = 50
 PREVIEW_COLUMNS = 40
+# Qt lays out every visible line in full, however far it runs past the window,
+# and takes about a second per 400,000 characters. The editor shows a line that
+# is longer than this in pieces.
+MAX_EDITOR_LINE = 10_000
+EDITOR_PIECE = 2_000
+# A Unicode noncharacter: this line and the next one are one line in the source.
+CONTINUED = "\ufdd2"
+CONTINUED_LINE = re.compile(CONTINUED + r"([^\n]*)\n")
+JSON_STRING = r'"[^"\\\n]*(?:\\[^\n][^"\\\n]*)*"'
+JSON_STRINGS = re.compile(JSON_STRING)
+JSON_STRING_OR_SPACE = re.compile(JSON_STRING + "|[\u00a0\u2028]")
+# Characters that a Qt document turns into a new line, whatever they are part of.
+QT_LINE_ENDS = re.compile("[\u2029\ufdd0\ufdd1]")
 EXAMPLE = """[
   {"name": "Mina", "active": true, "profile": {"city": "서울"}, "score": 92},
   {"name": "Jin", "active": false, "profile": {"city": "부산"}, "score": 87.5}
@@ -191,6 +205,63 @@ def tables_in(result) -> list[Table]:
     return []
 
 
+def _json_escape(match: re.Match) -> str:
+    return f"\\u{ord(match.group()):04x}"
+
+
+def _split_long_line(line: str) -> str:
+    if len(line) <= MAX_EDITOR_LINE:
+        return line
+    pieces = (line[start:start + EDITOR_PIECE] for start in range(0, len(line), EDITOR_PIECE))
+    return (CONTINUED + "\n").join(pieces)
+
+
+def _to_editor(text: str) -> str:
+    """Prepare JSON for the editor; ``SourceEditor.source()`` is the way back."""
+    text = text.replace(CONTINUED, r"\ufdd2")
+    if QT_LINE_ENDS.search(text):
+        text = JSON_STRINGS.sub(lambda string: QT_LINE_ENDS.sub(_json_escape, string.group()), text)
+    return "\n".join(map(_split_long_line, text.split("\n")))
+
+
+def _from_editor(text: str) -> str:
+    return CONTINUED_LINE.sub(r"\1", text).replace(CONTINUED, "")
+
+
+class SourceEditor(QPlainTextEdit):
+    """A plain text editor that returns the JSON it was given.
+
+    ``toPlainText()`` replaces no-break spaces and line separators even inside
+    JSON strings, so the text to convert comes from ``source()``.
+    """
+
+    def setPlainText(self, text: str) -> None:
+        super().setPlainText(_to_editor(text))
+
+    def insertFromMimeData(self, source: QMimeData) -> None:
+        if source.hasText():
+            text = QMimeData()
+            text.setText(_to_editor(source.text()))
+            source = text
+        super().insertFromMimeData(source)
+
+    def createMimeDataFromSelection(self) -> QMimeData:
+        selected = self.textCursor().selectedText()
+        if CONTINUED not in selected:
+            return super().createMimeDataFromSelection()
+        text = QMimeData()
+        text.setText(_from_editor(selected.replace("\u2029", "\n")))
+        return text
+
+    def source(self) -> str:
+        text = _from_editor(self.document().toRawText().replace("\u2029", "\n"))
+        if "\u00a0" in text or "\u2028" in text:
+            # Between values they are only layout, for example from a web page.
+            layout = {"\u00a0": " ", "\u2028": "\n"}
+            text = JSON_STRING_OR_SPACE.sub(lambda match: layout.get(match.group(), match.group()), text)
+        return text
+
+
 class Window(QWidget):
     def __init__(self):
         super().__init__()
@@ -279,7 +350,7 @@ class Window(QWidget):
         self.split = QSplitter(Qt.Orientation.Horizontal)
         self.split.setHandleWidth(12)
         self.split.setChildrenCollapsible(False)
-        self.editor = QPlainTextEdit()
+        self.editor = SourceEditor()
         self.editor.setObjectName("sourceEditor")
         editor_font = QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont)
         editor_font.setFamilies(["Consolas", editor_font.family()])
@@ -654,7 +725,7 @@ class Window(QWidget):
             return
         focus_preview = self.buttons["preview"].hasFocus()
         self.invalidate_preview()
-        source = self.editor.toPlainText()
+        source = self.editor.source()
         mode = self.input_mode.currentData()
         if exceeds_editor_limit(source):
             self.start_job("preparing", lambda: parse_table(source, mode),

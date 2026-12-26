@@ -1,20 +1,26 @@
 """Write real spreadsheet packages or delimited text from a Tablyfern table."""
 
 import csv
+import gc
 import os
 import re
 import time
+import traceback
+import zipfile
+from decimal import Decimal
 from pathlib import Path
 from shutil import copyfileobj, rmtree
-from tempfile import TemporaryFile, mkdtemp
+from tempfile import TemporaryFile
+from uuid import uuid4
 from xml.etree import ElementTree
 from xml.sax.saxutils import escape, quoteattr
 from zipfile import ZIP_DEFLATED, ZIP_STORED, LargeZipFile, ZipFile
 
 from xlsxwriter import Workbook
 from xlsxwriter.exceptions import FileSizeError, XlsxWriterException
+from xlsxwriter.worksheet import Worksheet
 
-from converter import Cell, ConversionError, Table, checkpoint
+from converter import Cell, ConversionError, JsonNumber, Table, checkpoint
 
 OPEN_XML_TYPES = {
     ".xlsm": "application/vnd.ms-excel.sheet.macroEnabled.main+xml",
@@ -37,6 +43,10 @@ ODS_START = f"""<?xml version="1.0" encoding="UTF-8"?>
   <office:body><office:spreadsheet>"""
 ODS_END = "</office:spreadsheet></office:body></office:document-content>"
 ODS_WHITESPACE = re.compile(r" +|[\t\n\r]")
+NEGATIVE_NUMBER = re.compile(r"-(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+# Whole numbers below this are written digit by digit in delimited text. It is
+# above every 128-bit integer, so identifiers do not turn into 1.7e+15.
+MAX_PLAIN_INTEGER = 1e39
 INVALID_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]")
 # Each export works in its own folder next to the destination, so the final
 # os.replace() stays on one volume and everything it leaves behind after a
@@ -45,6 +55,9 @@ SCRATCH_PREFIX = ".tablyfern-"
 SCRATCH_SUFFIX = ".partial"
 SCRATCH_LOCK = "in-use"
 STALE_SCRATCH_SECONDS = 6 * 60 * 60
+# The permissions of every file that Tablyfern 0.3.0 and earlier saved with a
+# Python whose mkdtemp() makes private folders. Nobody chose them for the file.
+PRIVATE_EXPORT_DACL = "D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;OW)"
 REPLACE_ATTEMPTS = 5
 REPLACE_DELAY = 0.1
 
@@ -81,12 +94,23 @@ def _export_error(exc: OSError, destination: Path) -> ExportFileError:
     return ExportFileError("save", exc, destination)
 
 
+class PlainTextWorksheet(Worksheet):
+    """Write text that starts with <r> and ends with </r> like any other text.
+
+    XlsxWriter takes it for the XML of its own rich strings, which Tablyfern
+    never writes, and would copy it into the sheet without escaping it.
+    """
+
+    def _xml_rich_inline_string(self, string, attributes=()) -> None:
+        self._xml_inline_string(string, True, attributes)
+
+
 def _write_xlsx(tables: dict[str, Table], output, scratch: Path) -> None:
     with Workbook(output, {"constant_memory": True, "tmpdir": str(scratch)}) as workbook:
         header_style = workbook.add_format({"bold": True, "bg_color": "#DCEFE6"})
         blank = workbook.add_format()
         for name, table in tables.items():
-            sheet = workbook.add_worksheet(name)
+            sheet = workbook.add_worksheet(name, PlainTextWorksheet)
             sheet.set_column(0, len(table.headers) - 1, 24)
             sheet.freeze_panes(1, 0)
             sheet.autofilter(0, 0, len(table.rows), len(table.headers) - 1)
@@ -117,8 +141,15 @@ def _write_open_xml_variant(tables: dict[str, Table], output: Path, extension: s
                         copyfileobj(source, destination)
 
 
+def _is_long_negative_number(text: str) -> bool:
+    """A JSON number that is text only because it needs more than 15 digits."""
+    return NEGATIVE_NUMBER.fullmatch(text) is not None and isinstance(JsonNumber(text).to_cell(), str)
+
+
 def _delimited_cell(value: Cell) -> str:
     if isinstance(value, str):
+        if _is_long_negative_number(value):
+            return value
         if value.startswith(("\t", "\r", "\n")) or value.lstrip().startswith(
             ("=", "+", "-", "@", "＝", "＋", "－", "＠")
         ):
@@ -128,7 +159,10 @@ def _delimited_cell(value: Cell) -> str:
         return "TRUE" if value else "FALSE"
     if value is None:
         return ""
-    return format(value, ".15g")
+    text = format(value, ".15g")
+    if "e+" in text and abs(value) < MAX_PLAIN_INTEGER:
+        return format(Decimal(text), "f")
+    return text
 
 
 def _write_delimited(table: Table, output: Path, extension: str) -> None:
@@ -169,29 +203,40 @@ def _write_ods(tables: dict[str, Table], output: Path) -> None:
         archive.writestr("mimetype", ODS_MIME, compress_type=ZIP_STORED)
         archive.writestr("META-INF/manifest.xml", ODS_MANIFEST)
         with archive.open("content.xml", "w") as stream:
-            stream.write(ODS_START.encode())
+            size = 0
+
+            def write(markup: str) -> None:
+                # Past its limit zipfile fails with a plain RuntimeError, and only when the entry is closed.
+                nonlocal size
+                data = markup.encode()
+                size += len(data)
+                if size > zipfile.ZIP64_LIMIT:
+                    raise LargeZipFile("content.xml would require ZIP64 extensions")
+                stream.write(data)
+
+            write(ODS_START)
             for name, table in tables.items():
                 width = len(table.headers)
-                stream.write(f"<table:table table:name={quoteattr(name)}>".encode())
+                write(f"<table:table table:name={quoteattr(name)}>")
                 # ODF requires the column declarations before the rows.
-                stream.write(_ods_empty("table:table-column", width).encode())
+                write(_ods_empty("table:table-column", width))
                 headers = "".join(_ods_cell(header, name, 1, i) for i, header in enumerate(table.headers, start=1))
-                stream.write(f"<table:table-row>{headers}</table:table-row>".encode())
+                write(f"<table:table-row>{headers}</table:table-row>")
                 for number, row in enumerate(table.rows, start=2):
                     checkpoint()
-                    stream.write(b"<table:table-row>")
+                    write("<table:table-row>")
                     previous = 0
                     for column, value in sorted(row.items()):
                         if column > previous:
-                            stream.write(_ods_empty("table:table-cell", column - previous).encode())
-                        stream.write(_ods_cell(value, name, number, column + 1).encode())
+                            write(_ods_empty("table:table-cell", column - previous))
+                        write(_ods_cell(value, name, number, column + 1))
                         previous = column + 1
                     # Pad every row to the full sheet width, empty rows included.
                     if width > previous:
-                        stream.write(_ods_empty("table:table-cell", width - previous).encode())
-                    stream.write(b"</table:table-row>")
-                stream.write(b"</table:table>")
-            stream.write(ODS_END.encode())
+                        write(_ods_empty("table:table-cell", width - previous))
+                    write("</table:table-row>")
+                write("</table:table>")
+            write(ODS_END)
 
 
 def save_table(table: Table, destination: Path) -> None:
@@ -234,6 +279,67 @@ def _remove_stale_scratch(folder: Path) -> None:
         rmtree(candidate, ignore_errors=True)
 
 
+def _make_scratch(folder: Path) -> Path:
+    # Not tempfile.mkdtemp(): on Windows its folder is private to the user, and
+    # a file moved out of it keeps those permissions instead of the ones that
+    # the destination folder passes on.
+    scratch = folder / f"{SCRATCH_PREFIX}{uuid4().hex}{SCRATCH_SUFFIX}"
+    scratch.mkdir()
+    return scratch
+
+
+def _copy_permissions(source: Path, target: Path) -> None:
+    """Carry the permissions set on an existing file over to its replacement.
+
+    Windows recalculates the inherited ones from the folder, unless ``source``
+    has inheritance turned off. A volume without permissions reports an error,
+    which leaves ``target`` with what it inherited.
+    """
+    if os.name != "nt" or not source.exists():
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    file_object, dacl_information = 1, 0x4  # SE_FILE_OBJECT, DACL_SECURITY_INFORMATION
+    protected_dacl, unprotected_dacl = 0x80000000, 0x20000000
+    dacl_is_protected = 0x1000  # SE_DACL_PROTECTED
+    advapi32, kernel32 = ctypes.WinDLL("advapi32"), ctypes.WinDLL("kernel32")
+    dacl, descriptor = ctypes.c_void_p(), ctypes.c_void_p()
+    if advapi32.GetNamedSecurityInfoW(
+        str(source), file_object, wintypes.DWORD(dacl_information),
+        None, None, ctypes.byref(dacl), None, ctypes.byref(descriptor),
+    ):
+        return
+    description = wintypes.LPWSTR()
+    try:
+        advapi32.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor, 1, wintypes.DWORD(dacl_information), ctypes.byref(description), None,
+        )
+        if description.value == PRIVATE_EXPORT_DACL:
+            return
+        control, revision = wintypes.WORD(), wintypes.DWORD()
+        advapi32.GetSecurityDescriptorControl(descriptor, ctypes.byref(control), ctypes.byref(revision))
+        inheritance = protected_dacl if control.value & dacl_is_protected else unprotected_dacl
+        advapi32.SetNamedSecurityInfoW(
+            str(target), file_object, wintypes.DWORD(dacl_information | inheritance), None, None, dacl, None,
+        )
+    finally:
+        kernel32.LocalFree(description)
+        kernel32.LocalFree(descriptor)
+
+
+def _release_files(error: BaseException) -> None:
+    """Close the files that a failed XlsxWriter export left open.
+
+    They live on in the frames of the traceback and in reference cycles, and
+    Windows cannot delete the work folder while they are open.
+    """
+    while error is not None:
+        traceback.clear_frames(error.__traceback__)
+        error = error.__context__
+    gc.collect()
+
+
 def _replace(source: Path, destination: Path) -> None:
     # Virus scanners and indexers can hold a new file for a moment; Excel holds
     # an open workbook until it is closed, which the retries do not wait for.
@@ -255,22 +361,27 @@ def _save(tables: dict[str, Table], destination: Path, extension: str) -> None:
     """
     try:
         _remove_stale_scratch(destination.parent)
-        scratch = Path(mkdtemp(prefix=SCRATCH_PREFIX, suffix=SCRATCH_SUFFIX, dir=destination.parent))
+        scratch = _make_scratch(destination.parent)
     except OSError as exc:
         raise _export_error(exc, destination) from exc
     lock = None
     try:
         lock = (scratch / SCRATCH_LOCK).open("xb")
         temporary = scratch / ("output" + extension)
-        if extension == ".xlsx":
-            _write_xlsx(tables, temporary, scratch)
-        elif extension in OPEN_XML_TYPES:
-            _write_open_xml_variant(tables, temporary, extension)
-        elif extension == ".ods":
-            _write_ods(tables, temporary)
-        else:
-            _write_delimited(tables["Data"], temporary, extension)
+        try:
+            if extension == ".xlsx":
+                _write_xlsx(tables, temporary, scratch)
+            elif extension in OPEN_XML_TYPES:
+                _write_open_xml_variant(tables, temporary, extension)
+            elif extension == ".ods":
+                _write_ods(tables, temporary)
+            else:
+                _write_delimited(tables["Data"], temporary, extension)
+        except BaseException as exc:
+            _release_files(exc)
+            raise
         checkpoint()
+        _copy_permissions(destination, temporary)
         _replace(temporary, destination)
     except (FileSizeError, LargeZipFile) as exc:
         raise ConversionError("workbook_size") from exc

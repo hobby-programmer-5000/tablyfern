@@ -1,11 +1,15 @@
-"""Regression tests for the six defects fixed after the 0.2.0 review."""
+"""Regression tests for the six defects fixed after the 0.2.0 review, and for later ones."""
 
 import gc
+import json
 import os
+import subprocess
 import threading
 import time
 import unittest
 from pathlib import Path
+from shutil import rmtree
+from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 from xml.etree import ElementTree
@@ -30,8 +34,6 @@ TABLE = f"{{{ODF}table:1.0}}"
 
 
 def _disk_table(rows: int = 40):
-    import json
-
     source = "\n".join(json.dumps({"id": index, "name": f"이름{index}"}) for index in range(rows)) + "\n"
     with patch("converter.EDITOR_THRESHOLD", 0):
         table = parse_table(source, "jsonl")
@@ -282,6 +284,176 @@ class OdsTests(TestCase):
         self.assertEqual(widths, [4] * 6)
 
 
+class ExportedTextTests(TestCase):
+    def delimited(self, source, extension=".csv"):
+        import csv
+
+        with scratch_folder() as folder:
+            destination = folder / ("sample" + extension)
+            save_table(parse_table(source), destination)
+            with destination.open(encoding="utf-8-sig", newline="") as stream:
+                return list(csv.reader(stream, delimiter="," if extension == ".csv" else "\t"))
+
+    def test_long_whole_numbers_keep_their_digits_in_delimited_text(self):
+        numbers = (
+            "1700000000123", "1700000000123456", "1700000000123450", "-1700000000123450",
+            "123456789012345000", "1000000000000000", "340282366920938000000000000000000000000",
+        )
+        for extension in (".csv", ".tsv"):
+            rows = self.delimited("[" + ",".join(numbers) + "]", extension)
+            self.assertEqual([row[0] for row in rows[1:]], list(numbers))
+        rows = self.delimited("[1.25, 0, 1e16, 1.5e300, 1e-7]")
+        self.assertEqual([row[0] for row in rows[1:]], ["1.25", "0", "1" + "0" * 16, "1.5e+300", "1e-07"])
+
+    def test_only_long_negative_numbers_are_exempt_from_formula_protection(self):
+        numbers = ("-73.98765", "-73.98765432109876", "-9007199254740993", "-1234567890.12345678e-3")
+        rows = self.delimited("[" + ",".join(numbers) + "]")
+        self.assertEqual([row[0] for row in rows[1:]], list(numbers))
+        formulas = (
+            "=1+1", "+1", "-1+1", "-42", "@SUM(1)", "-A1", " -73.98765432109876", "-73.98765432109876\n",
+            "-73.98765432109876+cmd|' /C calc'!A0", "-73.98765432109876-A1", "+73.98765432109876",
+            "-073.98765432109876", "-٧٣.٩٨٧٦٥٤٣٢١٠٩٨٧٦", "－73.98765432109876", "\t-73.98765432109876",
+        )
+        rows = self.delimited(json.dumps(formulas))
+        self.assertEqual([row[0] for row in rows[1:]], ["'" + formula for formula in formulas])
+
+    def test_text_that_looks_like_rich_text_xml_is_kept(self):
+        names = {"s": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+        texts = ("<r>hello</r>", "<r>Tom & Jerry</r>", "<r></r>", "<r> a\n\x01 </r>", "<r>open", "<p>b</p>")
+        expected = [text.replace("\x01", "_x0001_") for text in texts]
+        for extension in (".xlsx", ".xlsm"):
+            with self.subTest(extension=extension), scratch_folder() as folder:
+                destination = folder / ("sample" + extension)
+                save_table(parse_table(json.dumps([{"<r>head</r>": text, "next": "after"} for text in texts])), destination)
+                with ZipFile(destination) as archive:
+                    sheet = ElementTree.fromstring(archive.read("xl/worksheets/sheet1.xml"))
+                cells = [
+                    ["".join(part.text or "" for part in cell.iterfind(".//s:t", names)) for cell in row]
+                    for row in sheet.iterfind(".//s:row", names)
+                ]
+                self.assertEqual(cells, [["<r>head</r>", "next"], *([text, "after"] for text in expected)])
+
+
+class PackageFailureTests(TestCase):
+    def test_every_format_reports_a_package_over_the_size_limit(self):
+        table = parse_table(json.dumps(["a" * 30_000] * 10))
+        for extension in (".xlsx", ".xltx", ".ods"):
+            with self.subTest(extension=extension), scratch_folder() as folder:
+                destination = folder / ("sample" + extension)
+                with patch("zipfile.ZIP64_LIMIT", 1_000_000):
+                    save_table(table, destination)
+                size = destination.stat().st_size
+                with patch("zipfile.ZIP64_LIMIT", 200_000), self.assertRaises(ConversionError) as raised:
+                    save_table(table, destination)
+                self.assertEqual(raised.exception.code, "workbook_size")
+                self.assertEqual(destination.stat().st_size, size)
+                self.assertEqual(list(folder.iterdir()), [destination])
+
+    def test_full_disk_leaves_no_work_folder(self):
+        write = ZipFile.write
+        for extension in (".xlsx", ".xlsm"):
+            with self.subTest(extension=extension), scratch_folder() as folder:
+                parts = []
+
+                def fail_on_third_part(archive, *args, **kwargs):
+                    parts.append(args)
+                    if len(parts) == 3:
+                        raise OSError(28, "No space left on device")
+                    return write(archive, *args, **kwargs)
+
+                with patch.object(ZipFile, "write", fail_on_third_part), self.assertRaises(ConversionError) as raised:
+                    save_table(parse_table('{"a":1}'), folder / ("sample" + extension))
+                left = [path.name for path in folder.iterdir()]
+                self.addCleanup(rmtree, folder, ignore_errors=True)  # scratch_folder() removes files only
+                self.assertEqual((raised.exception.code, left), ("save", []))
+
+
+@unittest.skipUnless(os.name == "nt", "Windows permissions")
+class PermissionTests(TestCase):
+    USERS, GUESTS = "*S-1-5-32-545", "*S-1-5-32-546"
+
+    def icacls(self, *arguments):
+        subprocess.run(
+            ["icacls", *map(str, arguments)], check=True, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+
+    def permissions(self, path):
+        listing = path.with_suffix(".acl")
+        self.icacls(path, "/save", listing)
+        text = listing.read_text(encoding="utf-16-le")
+        listing.unlink()
+        return text.splitlines()[1]
+
+    def test_new_and_replaced_files_inherit_from_the_destination_folder(self):
+        with scratch_folder() as folder:
+            self.icacls(folder, "/grant", self.USERS + ":(OI)(CI)RX")
+            plain = folder / "plain.txt"
+            plain.write_text("x")
+            expected = self.permissions(plain)
+            self.assertIn("(A;ID;0x1200a9;;;BU)", expected)
+            for extension in (".xlsx", ".xlsm", ".ods", ".csv"):
+                destination = folder / ("report" + extension)
+                for state in ("new", "replaced"):
+                    with self.subTest(extension=extension, state=state):
+                        save_table(parse_table('{"a":1}'), destination)
+                        self.assertEqual(self.permissions(destination), expected)
+
+    def test_file_saved_by_an_earlier_version_gets_the_folder_permissions_back(self):
+        with scratch_folder() as folder:
+            self.icacls(folder, "/grant", self.USERS + ":(OI)(CI)RX")
+            destination = folder / "weekly.xlsx"
+            with TemporaryDirectory(dir=folder) as private:  # as exports were made up to 0.3.0
+                (Path(private) / "output.xlsx").write_bytes(b"previous version")
+                os.replace(Path(private) / "output.xlsx", destination)
+            save_table(parse_table('{"a":1}'), destination)
+            self.assertIn("(A;ID;0x1200a9;;;BU)", self.permissions(destination))
+
+    def test_replaced_file_keeps_its_own_permissions(self):
+        with scratch_folder() as folder:
+            self.icacls(folder, "/grant", self.USERS + ":(OI)(CI)RX")
+            shared, private = folder / "shared.xlsx", folder / "private.xlsx"
+            for path in (shared, private):
+                path.write_bytes(b"previous version")
+            self.icacls(shared, "/grant", self.GUESTS + ":R")
+            self.icacls(private, "/inheritance:d")
+            self.icacls(private, "/remove", self.USERS)
+            before = [self.permissions(path) for path in (shared, private)]
+            self.assertIn(";;;BG)", before[0])
+            self.assertNotIn(";;;BU)", before[1])
+            for path in (shared, private):
+                save_table(parse_table('{"a":1}'), path)
+                self.assertNotEqual(path.read_bytes(), b"previous version")
+            self.assertEqual([self.permissions(path) for path in (shared, private)], before)
+
+
+class DetectionTests(TestCase):
+    def error(self, source, mode="auto"):
+        with self.assertRaises(ConversionError) as raised:
+            parse_table(source, mode)
+        return raised.exception.code, raised.exception.details
+
+    def test_text_after_multi_line_json_is_reported_where_it_is(self):
+        document = '{\n  "name": "Mina",\n  "score": 92\n}\n'
+        for source in (document + "}\n", "\n" + document + "}", "[\n1\n]\n]"):
+            with self.subTest(source=source):
+                self.assertEqual(self.error(source), self.error(source, "json"))
+        self.assertEqual(self.error(document + "}\n"), ("invalid", {"line": 5, "column": 1}))
+        with patch("converter.EDITOR_THRESHOLD", 0):
+            self.assertEqual(self.error(document + "}\n"), ("invalid_record", {"record": 1}))
+
+    def test_json_lines_mistakes_keep_their_line(self):
+        cases = {
+            '{"a":1}\n{"a":}\n': (2, 6),
+            '{"a":1}\n}\n': (2, 1),
+            '{"a":1}}\n{"a":2}\n': (1, 8),
+            '\n{"a":1}\n{"a":2}\n': (1, 1),
+        }
+        for threshold in (EDITOR_THRESHOLD, 0):
+            for source, (line, column) in cases.items():
+                with self.subTest(source=source, threshold=threshold), patch("converter.EDITOR_THRESHOLD", threshold):
+                    self.assertEqual(self.error(source), ("invalid", {"line": line, "column": column}))
+
+
 @unittest.skipIf(os.environ.get("TABLYFERN_SKIP_GUI"), "GUI tests disabled")
 class WindowTests(TestCase):
     @classmethod
@@ -380,6 +552,99 @@ class WindowTests(TestCase):
         self.assertFalse(second.rows.closed)
         window.load_example()
         self.assertTrue(second.rows.closed)
+        window.deleteLater()
+
+    def paste(self, window, text):
+        from PySide6.QtCore import QMimeData
+
+        mime = QMimeData()
+        mime.setText(text)
+        window.editor.insertFromMimeData(mime)
+
+    def longest_line(self, window):
+        block, longest = window.editor.document().begin(), 0
+        while block.isValid():
+            longest = max(longest, block.length())
+            block = block.next()
+        return longest
+
+    def test_editor_keeps_special_spaces_inside_strings_only(self):
+        from app import Window
+
+        window = Window()
+        value = "1\u00a0234\u2028a\u2029b\ufdd0\ufdd1\ufdd2 \u202f\u3000"
+        source = json.dumps({"a": value, 'q"\\': "\u00a0"}, ensure_ascii=False)
+        rows = [{0: value, 1: "\u00a0"}]
+        self.paste(window, source)
+        window.update_preview()
+        self.assertEqual((window.status_key, window.table and window.table.rows), ("summary", rows))
+        window.editor.setPlainText(source)
+        window.editor.insertPlainText("\n")
+        window.update_preview()
+        self.assertEqual((window.status_key, window.table and window.table.rows), ("summary", rows))
+        # Copied from a web page, these characters are only indentation and line breaks.
+        for source in (
+            '{\u00a0\u00a0"a":\u00a01,\u2028\u00a0"b":\u00a0"x"\u2029}',
+            '{"a":1}\u2028{"b":"x"}',
+        ):
+            with self.subTest(source=ascii(source)):
+                window.editor.clear()
+                self.paste(window, source)
+                window.update_preview()
+                self.assertIsNotNone(window.table, window.status.text())
+                self.assertEqual(window.table.headers, ("a", "b"))
+        window.deleteLater()
+
+    def test_long_lines_are_shown_in_pieces_and_stay_the_same_source(self):
+        from app import Window
+
+        window = Window()
+        records = json.dumps([{"id": number, "name": "이름\u00a0😀"} for number in range(10_000)], ensure_ascii=False)
+        long_string = json.dumps({"a": "x\\\u2029" * 50_000}, ensure_ascii=False)
+        lines = long_string + "\r\n" + '{"b":1}\r\n' + long_string
+        for source in (records, long_string, lines, "[1,\n" + records + "\n]"):
+            expected = parse_table(source, "auto")
+            window.editor.clear()
+            self.paste(window, source)
+            for state in ("pasted", "opened"):
+                with self.subTest(source=source[:20], state=state):
+                    self.assertLess(self.longest_line(window), 20_000)
+                    window.update_preview()
+                    self.assertEqual(window.status_key, "summary")
+                    self.assertEqual((window.table.headers, window.table.rows), (expected.headers, expected.rows))
+                window.editor.setPlainText(source)
+        window.deleteLater()
+
+    def test_editing_and_copying_a_long_line_act_on_the_source(self):
+        from PySide6.QtCore import Qt
+        from PySide6.QtGui import QTextCursor
+        from PySide6.QtTest import QTest
+        from app import EDITOR_PIECE, Window
+
+        window = Window()
+        source = '["' + "abcdefghij" * 20_000 + '"]'
+        window.editor.setPlainText(source)
+        self.assertEqual(window.editor.source(), source)
+        window.editor.selectAll()
+        self.assertEqual(window.editor.createMimeDataFromSelection().text(), source)
+        cursor = window.editor.textCursor()
+        cursor.setPosition(window.editor.document().begin().next().position())
+        window.editor.setTextCursor(cursor)
+        QTest.keyClick(window.editor, Qt.Key.Key_X)
+        self.assertEqual(window.editor.source(), source[:EDITOR_PIECE] + "x" + source[EDITOR_PIECE:])
+        cursor.movePosition(QTextCursor.MoveOperation.Start)
+        window.editor.setTextCursor(cursor)
+        QTest.keyClick(window.editor, Qt.Key.Key_Return)
+        self.assertEqual(window.editor.source(), "\n" + source[:EDITOR_PIECE] + "x" + source[EDITOR_PIECE:])
+        window.deleteLater()
+
+    def test_line_break_in_json_with_long_lines_is_still_an_error(self):
+        from app import Window
+
+        window = Window()
+        self.paste(window, '["' + "a" * 200_000 + '\n"]')
+        window.update_preview()
+        self.assertEqual((window.status_key, window.status_values["line"]), ("invalid", 1))
         window.deleteLater()
 
 

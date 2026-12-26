@@ -344,6 +344,16 @@ def _load_lines(source: str) -> list:
     return records
 
 
+def _starts_with_record(lines: Iterable[str]) -> bool:
+    """Whether the first value ends on the line it starts on, as in JSON Lines."""
+    first = next(filter(None, (line.strip(" \t\n\r") for line in lines)), "")
+    try:
+        DECODER.raw_decode(first)
+    except json.JSONDecodeError:
+        return False
+    return True
+
+
 def parse_table(source: str, mode: str = "json") -> Table:
     try:
         source = source.removeprefix("\ufeff")
@@ -355,7 +365,10 @@ def parse_table(source: str, mode: str = "json") -> Table:
         try:
             root = _load(source)
         except json.JSONDecodeError as exc:
-            if mode == "auto" and exc.msg == "Extra data" and "\n" in source:
+            if (
+                mode == "auto" and exc.msg == "Extra data" and "\n" in source
+                and _starts_with_record(source.split("\n"))
+            ):
                 return _to_table(_load_lines(source))
             raise
         return _to_table(root if isinstance(root, list) else [root])
@@ -485,6 +498,9 @@ def _stream_table(stream: TextIO, mode: str, check_source=None) -> Table:
         return _read_stream(stream, JsonRecords, check_source, detect_trailing=mode == "auto")
     except ExtraJsonData:
         if mode != "auto":
+            raise
+        stream.seek(0)
+        if not _starts_with_record(stream):
             raise
     return _read_stream(stream, _stream_lines, check_source)
 
